@@ -1,10 +1,25 @@
 import Alexa, { CallbackWithError, CallbackWithErrorAndBody, SequenceNodeCommand, SequenceValue, Serial, SerialOrNameOrArray } from 'alexa-remote2';
 import express from 'express';
 import fs from 'fs';
+import http from 'http';
 import os from 'os';
 import path from 'path';
 import swaggerJsdoc from 'swagger-jsdoc';
 import swaggerUi from 'swagger-ui-express';
+
+// Amazon's login page asks the browser to turn every request into https. The login proxy of
+// alexa-cookie2 only speaks http and passes that on, so submitting the form fails with
+// ERR_SSL_PROTOCOL_ERROR. Drop that one instruction from the headers we send.
+const setHeader = http.ServerResponse.prototype.setHeader;
+http.ServerResponse.prototype.setHeader = function (name: string, value: any) {
+    if (name.toLowerCase() === 'content-security-policy') {
+        const kept = ([] as string[]).concat(value)
+            .filter(policy => !/^\s*upgrade-insecure-requests\b/i.test(policy));
+        if (kept.length === 0) return this;
+        value = kept;
+    }
+    return setHeader.call(this, name, value);
+};
 
 const args = process.argv.slice(2);
 const configFilePath = args[0];
