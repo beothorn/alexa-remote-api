@@ -34,7 +34,6 @@ const specs = swaggerJsdoc(options);
 
 
 const cookiePath = 'alexa-cookie.txt';
-const macDmsPath = 'macDms.txt';
 const homeDir = os.homedir();
 const separator = path.sep;
 const alexaRemotePath = path.join(homeDir, '.alexaRemote');
@@ -42,8 +41,13 @@ const alexaRemotePath = path.join(homeDir, '.alexaRemote');
 if (!fs.existsSync(alexaRemotePath)) {
     fs.mkdirSync(alexaRemotePath);
 }
+// The saved files give access to the Amazon account.
+restrictToOwner(alexaRemotePath, 0o700);
+for (const file of fs.readdirSync(alexaRemotePath)) {
+    restrictToOwner(path.join(alexaRemotePath, file), 0o600);
+}
 
-console.log(`Folder created at: ${alexaRemotePath}`);
+console.log(`Using folder: ${alexaRemotePath}`);
 
 const expressPort = config.expressPort;
 const app = express();
@@ -54,38 +58,43 @@ app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(specs));
 let alexa:Alexa;
 
 function startAlexa(cookie: any, errorHandler: CallbackWithError) {
-    alexa = new Alexa();
-    alexa.init(
+    // Stop the refresh timer of a previous connection.
+    alexa?.stop();
+    const instance = new Alexa();
+    alexa = instance;
+    instance.on('cookie', () => {
+        // cookieData holds the refresh token needed to renew the login after a restart.
+        // The cookie string given to this event is not enough for that.
+        if (instance === alexa && instance.cookieData) {
+            writeToFile(cookiePath, instance.cookieData);
+        }
+    });
+    instance.init(
         {
             cookie: cookie,
             proxyOnly: true,
             proxyOwnIp: config.proxyOwnIp, //'192.168.2.169',
             proxyPort: config.proxyPort,
-            proxyLogLevel: 'info',
+            proxyLogLevel: 'warn',
             bluetooth: true,
-            logger: console.log,
-            macDms: readFromFile(macDmsPath),
+            // The library logs cookies and tokens, so only enable this to debug.
+            logger: process.env.ALEXA_DEBUG ? console.log : undefined,
         }, errorHandler
     );
-    alexa.on('cookie', (cookie: any, _csrf:any, macDms:any) => {
-        console.log("Received cookie.");
-        console.log(cookie);
-        console.log("Received macDms.");
-        console.log(macDms);
-        writeToFile(cookiePath, cookie);
-        writeToFile(macDmsPath, macDms);
-    });
 }
 
 const cookieFromFile:any = readFromFile(cookiePath);
-if(cookieFromFile){
+// Without these the library cannot renew the login, and with no macDms it retries forever.
+if (cookieFromFile?.localCookie && cookieFromFile.refreshToken && cookieFromFile.macDms) {
     startAlexa(cookieFromFile, ((err) => {
         if (err) {
-            console.log(err);
+            console.log(err.message);
         } else {
             console.log('Alexa connection was reinitialized');
         }
     }) as CallbackWithError);
+} else if (cookieFromFile) {
+    console.warn('Saved login cannot be renewed (old or incomplete). Use /reconnect to log in again.');
 }
 
 app.get('/', (req, res) => {
@@ -112,9 +121,16 @@ app.delete('/clearCookies', (req, res) => {
  *     summary: Redirects to login on amazon via proxy.
  */
 app.get('/reconnect', (req, res) => {
+    // The library calls this again after the login and after each cookie renewal,
+    // but the request can only be answered once.
     startAlexa({}, ((err) => {
         if (err) {
-            console.log(err);
+            console.log(err.message);
+        } else {
+            console.log('Alexa connection was reinitialized');
+        }
+        if (res.headersSent) return;
+        if (err) {
             const url = extractUrl(err.message);
             if (url == 'no match') {
                 res.send(`Error reinitializing: ${err.message}`);
@@ -722,8 +738,6 @@ app.get('/getSmarthomeDevices', (req, res) => {
         if (err) {
             return res.status(500).json({ error: 'Something went wrong' });
         }
-        console.log(result);
-
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify(result));
     }) as CallbackWithErrorAndBody);
@@ -1067,9 +1081,21 @@ function readFromFile(path: string) {
 function writeToFile(path:string, data: any) {
     try {
         const jsonString = JSON.stringify(data, null, 2);
-        fs.writeFileSync(`${alexaRemotePath}${separator}${path}`, jsonString);
-        console.log(`Successfully writen ${path}`);
+        const target = `${alexaRemotePath}${separator}${path}`;
+        // Write to a temporary file first, so a crash cannot leave half a file.
+        const temporary = `${target}.tmp`;
+        fs.writeFileSync(temporary, jsonString, { mode: 0o600 });
+        fs.renameSync(temporary, target);
+        console.log(`Successfully written ${path}`);
     } catch (err) {
         console.error(`Error writing file ${path}`, err);
+    }
+}
+
+function restrictToOwner(path: string, mode: number) {
+    try {
+        fs.chmodSync(path, mode);
+    } catch (err: any) {
+        console.warn(`Could not restrict permissions of ${path}: ${err.message}`);
     }
 }
