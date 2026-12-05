@@ -6,6 +6,7 @@ import os from 'os';
 import path from 'path';
 import swaggerJsdoc from 'swagger-jsdoc';
 import swaggerUi from 'swagger-ui-express';
+import { buildPaths, registerEndpoints } from './endpoints';
 
 // Amazon's login page asks the browser to turn every request into https. The login proxy of
 // alexa-cookie2 only speaks http and passes that on, so submitting the form fails with
@@ -40,12 +41,16 @@ const options = {
     info: {
       title: 'My API',
       version: '1.0.0',
+      // Swagger ui shows this as markdown. A link is the way to open /reconnect, because
+      // "Try it out" cannot follow the redirect to the Amazon login.
+      description: '[Log in to Amazon again (reconnect)](/reconnect)',
     },
   },
   apis: ['./src/**/*.ts'], // files containing annotations as above
 };
 
-const specs = swaggerJsdoc(options);
+const specs: any = swaggerJsdoc(options);
+specs.paths = { ...specs.paths, ...buildPaths() };
 
 
 const cookiePath = 'alexa-cookie.txt';
@@ -94,8 +99,22 @@ function startAlexa(cookie: any, errorHandler: CallbackWithError) {
             bluetooth: true,
             // The library logs cookies and tokens, so only enable this to debug.
             logger: process.env.ALEXA_DEBUG ? console.log : undefined,
-        }, errorHandler
+        },
+        // A replaced connection must not answer or report anything anymore.
+        ((err) => { if (instance === alexa) errorHandler(err); }) as CallbackWithError
     );
+}
+
+// Closes the login proxy, which lives in alexa-cookie2 and is shared by all instances.
+// The library only calls back when a proxy was open, so do not wait forever.
+function stopProxy(instance: Alexa): Promise<void> {
+    return new Promise(resolve => {
+        const timer = setTimeout(resolve, 3000);
+        instance.stopProxyServer(() => {
+            clearTimeout(timer);
+            resolve();
+        });
+    });
 }
 
 const cookieFromFile:any = readFromFile(cookiePath);
@@ -114,28 +133,45 @@ if (cookieFromFile?.localCookie && cookieFromFile.refreshToken && cookieFromFile
 
 app.get('/', (req, res) => {
     if (!alexa) {
-        res.send('Use /reconnect to start and /api-docs to see endpoints. Please change your authentication to use an OTP instead of SMS or email.');
+        res.send('Use <a href="/reconnect">/reconnect</a> to start and <a href="/api-docs">/api-docs</a> to see endpoints. Please change your authentication to use an OTP instead of SMS or email.');
+    } else {
+        res.redirect('/api-docs');
     }
 });
 
 /**
  * @swagger
- * /clearSavedFiles:
+ * /clearCookies:
  *   delete:
  *     summary: Deletes cookies and other persisted files.
  */
 app.delete('/clearCookies', (req, res) => {
-    fs.rmdirSync(alexaRemotePath);
-    fs.mkdirSync(alexaRemotePath);
+    fs.rmSync(alexaRemotePath, { recursive: true, force: true });
+    fs.mkdirSync(alexaRemotePath, { mode: 0o700 });
+    res.sendStatus(200);
 });
 
 /**
  * @swagger
  * /reconnect:
  *   get:
- *     summary: Redirects to login on amazon via proxy.
+ *     summary: Forgets the current login and redirects to the login on amazon via proxy.
+ *     description: Also available as a link at the top of this page. Open it in the browser, "Try it out" cannot follow the redirect.
+ *     responses:
+ *       302:
+ *         description: Redirect to the login proxy.
  */
-app.get('/reconnect', (req, res) => {
+app.get('/reconnect', async (req, res) => {
+    // The login proxy is shared by the whole process. If the previous one is still open, or the
+    // old connection is still trying to renew an invalid login, the new proxy cannot start.
+    // So drop everything of the old connection first.
+    const previous = alexa;
+    alexa = undefined as unknown as Alexa;
+    if (previous) {
+        previous.stop();
+        await stopProxy(previous);
+    }
+    fs.rmSync(path.join(alexaRemotePath, cookiePath), { force: true });
     // The library calls this again after the login and after each cookie renewal,
     // but the request can only be answered once.
     startAlexa({}, ((err) => {
@@ -148,10 +184,9 @@ app.get('/reconnect', (req, res) => {
         if (err) {
             const url = extractUrl(err.message);
             if (url == 'no match') {
-                res.send(`Error reinitializing: ${err.message}`);
+                res.status(500).send(`Error reinitializing: ${err.message}`);
             } else {
                 res.redirect(url);
-                return;
             }
         } else {
             res.send('alexa connection was reinitialized');
@@ -657,7 +692,7 @@ type GetPlayerInfo = {
  */
 app.get("/getPlayerInfo", (req, res) => {
     const { serialOrName } = req.query as unknown as GetMedia;
-    alexa.getMedia(serialOrName, (err, result) => {
+    alexa.getPlayerInfo(serialOrName, (err, result) => {
         if (err) return res.status(500).json({ error: 'Something went wrong' });
         res.status(200).json(result);
     });
@@ -1064,6 +1099,8 @@ type PlayMusicProvider = {
         return res.json(result);
     });
 });
+
+registerEndpoints(app, () => alexa);
 
 app.listen(expressPort, () => {
     console.log(`Example app listening on port ${expressPort}`)
